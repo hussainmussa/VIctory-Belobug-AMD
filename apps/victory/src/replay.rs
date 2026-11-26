@@ -214,6 +214,18 @@ pub(crate) struct Replay {
     view_limit: u32,
     #[arg(long, default_value_t = 0)]
     raw_views: u32,
+    /// With --retranslate: the widest wave of the host the shaders are for
+    /// (VICTORY_HOST_WAVE's meaning; 0: unknown). Without it the environment
+    /// is asked, and 64 is taken when that says nothing either.
+    #[arg(long)]
+    host_wave: Option<u32>,
+    /// With --retranslate: the host is an AMD RDNA card, whatever
+    /// VICTORY_HOST_RDNA says (the default when nothing says otherwise).
+    #[arg(long, conflicts_with = "no_host_rdna")]
+    host_rdna: bool,
+    /// With --retranslate: the host is not an AMD RDNA card.
+    #[arg(long)]
+    no_host_rdna: bool,
     /// Use the D3D12 debug layer (slow).
     #[arg(long)]
     debug_layer: bool,
@@ -249,7 +261,17 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &mut |line| println!("{line}"));
     }
     if let Some(into) = &r.retranslate {
-        return retranslate(&r.folder, into, r.view_limit, r.raw_views);
+        let rdna = if r.host_rdna { Some(true) } else { r.no_host_rdna.then_some(false) };
+        // `VICTORY_HOST_WAVE` (`VICTORY_HOST_MAX_WAVE`), `VICTORY_HOST_RDNA=1`: as for `victory translate`.
+        let host = retranslate_host(
+            r.host_wave,
+            rdna,
+            std::env::var_os("VICTORY_HOST_WAVE").as_deref(),
+            std::env::var_os("VICTORY_HOST_MAX_WAVE").as_deref(),
+            std::env::var_os("VICTORY_HOST_RDNA").as_deref(),
+            |message| eprintln!("{message}"),
+        );
+        return retranslate(&r.folder, into, r.view_limit, r.raw_views, host);
     }
     let until = match &r.until {
         Some(text) => Some(
@@ -433,8 +455,31 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     Ok(())
 }
 
-/// Translates the capture's shaders into `into`.
-fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32, raw_views: u32) -> Result<()> {
+/// The host `--retranslate` translates for, as (its widest wave, whether it
+/// is an AMD RDNA card): a flag first, then the environment as `victory
+/// translate` reads it, then a 64-lane RDNA card, which is what this was
+/// before it asked.
+fn retranslate_host(
+    flag_wave: Option<u32>,
+    flag_rdna: Option<bool>,
+    env_wave: Option<&std::ffi::OsStr>,
+    env_alias: Option<&std::ffi::OsStr>,
+    env_rdna: Option<&std::ffi::OsStr>,
+    warn: impl FnMut(String),
+) -> (u32, bool) {
+    let wave = flag_wave.or_else(|| crate::translate::host_wave::select(env_wave, env_alias, warn));
+    let rdna = flag_rdna.or_else(|| env_rdna.map(|v| v == "1"));
+    (wave.unwrap_or(64), rdna.unwrap_or(true))
+}
+
+/// Translates the capture's shaders into `into`, for `host` ([`retranslate_host`]).
+fn retranslate(
+    folder: &std::path::Path,
+    into: &std::path::Path,
+    view_limit: u32,
+    raw_views: u32,
+    (host_wave, host_rdna): (u32, bool),
+) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let wanted = play::title_shaders(folder)?;
     let kept = play::find(folder)?.with_file_name("containers");
@@ -465,8 +510,8 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     }
     println!("{} containers not found", missing.len());
-    victory_shader::emit::set_host_max_wave(64);
-    victory_shader::emit::set_host_rdna(true);
+    victory_shader::emit::set_host_max_wave(host_wave);
+    victory_shader::emit::set_host_rdna(host_rdna);
     victory_shader::emit::set_view_heap_limit(view_limit);
     victory_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();
@@ -489,7 +534,14 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
             });
         }
     });
-    println!("{} of {} shaders translated, {:.1} s", done.into_inner(), all.len(), started.elapsed().as_secs_f64());
+    let done = done.into_inner();
+    tracing::info!(done, of = all.len(), host_wave, host_rdna, "replay: shaders retranslated");
+    println!(
+        "{done} of {} shaders translated for a {host_wave}-lane host ({}), {:.1} s",
+        all.len(),
+        if host_rdna { "RDNA" } else { "not RDNA" },
+        started.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
@@ -503,5 +555,33 @@ mod tests {
         assert_eq!(super::pair("12,7", ','), Some((12, 7)));
         assert_eq!(super::pair("12", ','), None);
         assert_eq!(super::range("1..x"), None);
+    }
+
+    #[test]
+    fn the_host_retranslate_translates_for() {
+        use std::ffi::OsStr;
+        let host = |wave, rdna, env_wave: Option<&str>, env_alias: Option<&str>, env_rdna: Option<&str>| {
+            let mut said = Vec::new();
+            let host = super::retranslate_host(
+                wave,
+                rdna,
+                env_wave.map(OsStr::new),
+                env_alias.map(OsStr::new),
+                env_rdna.map(OsStr::new),
+                |message| said.push(message),
+            );
+            (host, said.len())
+        };
+        // Nothing said: what it was before it asked.
+        assert_eq!(host(None, None, None, None, None), ((64, true), 0));
+        // The environment, as `victory translate` reads it.
+        assert_eq!(host(None, None, Some("32"), None, Some("0")), ((32, false), 0));
+        assert_eq!(host(None, None, None, Some("32"), Some("1")), ((32, true), 1));
+        assert_eq!(host(None, None, Some("0"), None, Some("yes")), ((0, false), 0));
+        // A value that is no number is said and not used.
+        assert_eq!(host(None, None, Some("wide"), None, None), ((64, true), 1));
+        // A flag wins over the environment, which is then not asked.
+        assert_eq!(host(Some(32), Some(false), Some("64"), Some("wide"), Some("1")), ((32, false), 0));
+        assert_eq!(host(None, Some(true), Some("32"), None, Some("0")), ((32, true), 0));
     }
 }
