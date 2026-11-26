@@ -51,6 +51,12 @@ pub fn run(
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // A folder cannot be read as a file, and Windows says "Access is denied" of it.
+    anyhow::ensure!(
+        !exe.is_dir(),
+        "{} is a folder: give the path of the title's executable inside it",
+        exe.display()
+    );
     if execute {
         check_cpu_features()?;
     }
