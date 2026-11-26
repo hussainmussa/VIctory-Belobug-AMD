@@ -216,11 +216,11 @@ pub(crate) struct Replay {
     raw_views: u32,
     /// With --retranslate: the widest wave of the host the shaders are for
     /// (VICTORY_HOST_WAVE's meaning; 0: unknown). Without it the environment
-    /// is asked, and 64 is taken when that says nothing either.
+    /// is asked, then this PC's card, and 64 is taken when none says.
     #[arg(long)]
     host_wave: Option<u32>,
     /// With --retranslate: the host is an AMD RDNA card, whatever
-    /// VICTORY_HOST_RDNA says (the default when nothing says otherwise).
+    /// VICTORY_HOST_RDNA and this PC's card say.
     #[arg(long, conflicts_with = "no_host_rdna")]
     host_rdna: bool,
     /// With --retranslate: the host is not an AMD RDNA card.
@@ -229,6 +229,13 @@ pub(crate) struct Replay {
     /// Use the D3D12 debug layer (slow).
     #[arg(long)]
     debug_layer: bool,
+}
+
+impl Replay {
+    /// `--host-rdna` or `--no-host-rdna`, when one was given.
+    fn host_rdna_flag(&self) -> Option<bool> {
+        if self.host_rdna { Some(true) } else { self.no_host_rdna.then_some(false) }
+    }
 }
 
 /// `3..7` (both included) or `5`.
@@ -261,15 +268,21 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &mut |line| println!("{line}"));
     }
     if let Some(into) = &r.retranslate {
-        let rdna = if r.host_rdna { Some(true) } else { r.no_host_rdna.then_some(false) };
         // `VICTORY_HOST_WAVE` (`VICTORY_HOST_MAX_WAVE`), `VICTORY_HOST_RDNA=1`: as for `victory translate`.
         let host = retranslate_host(
             r.host_wave,
-            rdna,
+            r.host_rdna_flag(),
             std::env::var_os("VICTORY_HOST_WAVE").as_deref(),
             std::env::var_os("VICTORY_HOST_MAX_WAVE").as_deref(),
             std::env::var_os("VICTORY_HOST_RDNA").as_deref(),
             |message| eprintln!("{message}"),
+            || {
+                let card = victory_shader::emit::host::Host::new(false).ok()?;
+                if let Some(name) = card.adapter_name() {
+                    println!("translating for this PC's card: {name}");
+                }
+                card.translation_caps()
+            },
         );
         return retranslate(&r.folder, into, r.view_limit, r.raw_views, host);
     }
@@ -456,9 +469,10 @@ pub(crate) fn run(r: Replay) -> Result<()> {
 }
 
 /// The host `--retranslate` translates for, as (its widest wave, whether it
-/// is an AMD RDNA card): a flag first, then the environment as `victory
-/// translate` reads it, then a 64-lane RDNA card, which is what this was
-/// before it asked.
+/// is an AMD RDNA card). Each of the two is taken from a flag first, then the
+/// environment as `victory translate` reads it, then this PC's card (`card`,
+/// asked only when one of them is still open), then a 64-lane RDNA card, which
+/// is what this was before it asked.
 fn retranslate_host(
     flag_wave: Option<u32>,
     flag_rdna: Option<bool>,
@@ -466,10 +480,15 @@ fn retranslate_host(
     env_alias: Option<&std::ffi::OsStr>,
     env_rdna: Option<&std::ffi::OsStr>,
     warn: impl FnMut(String),
+    card: impl FnOnce() -> Option<(u32, bool)>,
 ) -> (u32, bool) {
     let wave = flag_wave.or_else(|| crate::translate::host_wave::select(env_wave, env_alias, warn));
     let rdna = flag_rdna.or_else(|| env_rdna.map(|v| v == "1"));
-    (wave.unwrap_or(64), rdna.unwrap_or(true))
+    if let (Some(wave), Some(rdna)) = (wave, rdna) {
+        return (wave, rdna);
+    }
+    let (card_wave, card_rdna) = card().unwrap_or((64, true));
+    (wave.unwrap_or(card_wave), rdna.unwrap_or(card_rdna))
 }
 
 /// Translates the capture's shaders into `into`, for `host` ([`retranslate_host`]).
@@ -560,28 +579,61 @@ mod tests {
     #[test]
     fn the_host_retranslate_translates_for() {
         use std::ffi::OsStr;
-        let host = |wave, rdna, env_wave: Option<&str>, env_alias: Option<&str>, env_rdna: Option<&str>| {
-            let mut said = Vec::new();
+        // (flags, environment, this PC's card) -> (the host, warnings, whether the card was asked)
+        let host = |wave, rdna, env: [Option<&str>; 3], card: Option<(u32, bool)>| {
+            let (mut said, mut asked) = (0, false);
             let host = super::retranslate_host(
                 wave,
                 rdna,
-                env_wave.map(OsStr::new),
-                env_alias.map(OsStr::new),
-                env_rdna.map(OsStr::new),
-                |message| said.push(message),
+                env[0].map(OsStr::new),
+                env[1].map(OsStr::new),
+                env[2].map(OsStr::new),
+                |_| said += 1,
+                || {
+                    asked = true;
+                    card
+                },
             );
-            (host, said.len())
+            (host, said, asked)
         };
-        // Nothing said: what it was before it asked.
-        assert_eq!(host(None, None, None, None, None), ((64, true), 0));
-        // The environment, as `victory translate` reads it.
-        assert_eq!(host(None, None, Some("32"), None, Some("0")), ((32, false), 0));
-        assert_eq!(host(None, None, None, Some("32"), Some("1")), ((32, true), 1));
-        assert_eq!(host(None, None, Some("0"), None, Some("yes")), ((0, false), 0));
+        const NVIDIA: Option<(u32, bool)> = Some((32, false));
+        const RDNA: Option<(u32, bool)> = Some((64, true));
+        // Nothing said: this PC's card, and without one what it was before it asked.
+        assert_eq!(host(None, None, [None; 3], NVIDIA), ((32, false), 0, true));
+        assert_eq!(host(None, None, [None; 3], RDNA), ((64, true), 0, true));
+        assert_eq!(host(None, None, [None; 3], None), ((64, true), 0, true));
+        // The environment, as `victory translate` reads it; the card is not asked.
+        assert_eq!(host(None, None, [Some("32"), None, Some("0")], RDNA), ((32, false), 0, false));
+        assert_eq!(host(None, None, [None, Some("32"), Some("1")], NVIDIA), ((32, true), 1, false));
+        assert_eq!(host(None, None, [Some("0"), None, Some("yes")], RDNA), ((0, false), 0, false));
+        // Each of the two on its own: what is not said is the card's.
+        assert_eq!(host(None, None, [Some("32"), None, None], NVIDIA), ((32, false), 0, true));
+        assert_eq!(host(None, None, [Some("64"), None, None], NVIDIA), ((64, false), 0, true));
+        assert_eq!(host(None, Some(true), [None; 3], NVIDIA), ((32, true), 0, true));
         // A value that is no number is said and not used.
-        assert_eq!(host(None, None, Some("wide"), None, None), ((64, true), 1));
+        assert_eq!(host(None, None, [Some("wide"), None, None], NVIDIA), ((32, false), 1, true));
         // A flag wins over the environment, which is then not asked.
-        assert_eq!(host(Some(32), Some(false), Some("64"), Some("wide"), Some("1")), ((32, false), 0));
-        assert_eq!(host(None, Some(true), Some("32"), None, Some("0")), ((32, true), 0));
+        assert_eq!(host(Some(32), Some(false), [Some("64"), Some("wide"), Some("1")], RDNA), ((32, false), 0, false));
+        assert_eq!(host(None, Some(true), [Some("32"), None, Some("0")], NVIDIA), ((32, true), 0, false));
+    }
+
+    #[test]
+    fn the_host_flags() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            replay: super::Replay,
+        }
+        let flags = |more: &[&str]| {
+            Cli::try_parse_from(["replay", "capture", "--retranslate", "out"].iter().chain(more))
+                .map(|cli| (cli.replay.host_wave, cli.replay.host_rdna_flag()))
+                .ok()
+        };
+        assert_eq!(flags(&[]), Some((None, None)));
+        assert_eq!(flags(&["--host-wave", "32", "--no-host-rdna"]), Some((Some(32), Some(false))));
+        assert_eq!(flags(&["--host-rdna"]), Some((None, Some(true))));
+        assert_eq!(flags(&["--host-rdna", "--no-host-rdna"]), None);
+        assert_eq!(flags(&["--host-wave", "wide"]), None);
     }
 }
