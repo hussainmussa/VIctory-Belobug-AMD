@@ -160,14 +160,31 @@ pub(crate) fn translation() -> [u8; 32] {
 /// can do decides the form of some programs.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
-    let misses = MISSES.load(Ordering::Relaxed);
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
-    match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, true)?,
+    precompiled(CACHE.get(), &build(), container, translate)
+}
+
+/// [`precompile`] with the cache and the translator given. The translation
+/// was there when this call left the translator alone. (The count of misses
+/// is every thread's: by it a shader found in the cache was "translated
+/// now" when another thread stored one meanwhile, as `translate --warm`
+/// then printed, and one translated with no cache was "there".)
+fn precompiled(
+    cache: Option<&Cache>,
+    build: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<bool, String> {
+    let ran = AtomicBool::new(false);
+    let translate = |c: &[u8]| {
+        ran.store(true, Ordering::Relaxed);
+        translate(c)
+    };
+    match cache {
+        Some(cache) => cached(cache, build, container, translate, true)?,
         None => translate(container)?,
     };
-    // (Counts other threads' misses too: the caller only adds them up.)
-    Ok(MISSES.load(Ordering::Relaxed) == misses)
+    Ok(!ran.load(Ordering::Relaxed))
 }
 
 /// The translation of a console shader container, from the cache when
@@ -584,5 +601,53 @@ mod tests {
         // (Other tests count too; these at least.)
         let (s, r, c) = stale_counts();
         assert!(s >= stale + 2 && r > refreshed && c > changed, "{s} {r} {c}");
+    }
+
+    /// Translated with no cache to keep it in: not "there already".
+    #[test]
+    fn precompiling_without_a_cache_is_not_there() {
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        assert_eq!(precompiled(None, &[13; 32], b"no cache", translate), Ok(false));
+        assert_eq!(precompiled(None, &[13; 32], b"no cache", translate), Ok(false));
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
+        assert_eq!(precompiled(None, &[13; 32], b"no cache", fail), Err("unsupported".to_owned()));
+    }
+
+    /// Whether a translation was there is the call's own answer, whatever
+    /// other threads store meanwhile. A shader found in the cache never
+    /// reaches the translator, so nothing here can hold it between the two
+    /// readings of the shared count that answered before: the other thread
+    /// stores 500 entries while this one asks 500 times (of which that
+    /// count answered "translated now" some twenty times).
+    #[test]
+    fn precompiling_answers_for_its_own_shader() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [11u8; 32];
+        let translate = |_: &[u8]| Ok(shader());
+        assert_eq!(precompiled(Some(&cache), &build, b"there", translate), Ok(false));
+        assert_eq!(precompiled(Some(&cache), &build, b"there", translate), Ok(true));
+        let wrong = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..500u32 {
+                    assert_eq!(precompiled(Some(&cache), &build, &i.to_le_bytes(), translate), Ok(false));
+                }
+            });
+            s.spawn(|| {
+                for _ in 0..500 {
+                    if precompiled(Some(&cache), &build, b"there", translate) != Ok(true) {
+                        wrong.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        });
+        let wrong = wrong.load(Ordering::Relaxed);
+        assert_eq!(wrong, 0, "{wrong} of 500 shaders found in the cache were said translated now");
     }
 }
